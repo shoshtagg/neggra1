@@ -1,0 +1,628 @@
+/*
+ * Step 6: where to stand once there is nothing left to shoot.
+ *
+ * The plan called for a score field over the whole board with a preferred
+ * standoff band and an obstacle-shadow heuristic for cover. With 4 MP the
+ * reachable set is only ~40 cells, which is small enough to skip the
+ * heuristic entirely and ask the engine directly whether an enemy can see
+ * each candidate — the exact answer, for 31 operations a pair.
+ *
+ * Both halves of the trade are measured in hit points, and measured the same
+ * way: fill an entity's TP budget with the best of whatever it owns that
+ * reaches, and read off the damage. Ours is what we could deal from a cell,
+ * theirs is what could be dealt to us there, and a cell is worth the
+ * difference. That is why the trade has no tuned weight left in it at all: the
+ * one term that remains — what a hit point taken costs relative to a hit point
+ * dealt — is read off the two life pools, where before there were a firepower
+ * weight and a threat weight in units of nothing, balanced against each other
+ * by hand.
+ *
+ * Measuring firepower as damage rather than as a count of items that reach
+ * earns its keep twice over: a cell at range 10 where only spark reaches
+ * scores far below one at range 5 where the shotgun comes online, and a cell
+ * where three weak items reach no longer outscores one where the single item
+ * we could actually afford to fire twice does.
+ *
+ * The subtle part is that every item in this kit needs line of sight, and the
+ * engine's sight test is symmetric — so cover and a firing lane are the same
+ * lane. A hiding spot is therefore a real local optimum: stepping out of it
+ * gives up the cover bonus AND takes on the threat penalty, a cliff that no
+ * sane per-cell approach gradient outweighs. Hence `advance()`: when nothing
+ * on the whole reachable set can shoot, cover is worth nothing and closing the
+ * distance is the only move that changes the fight.
+ */
+class Field {
+	// What one hit point taken costs us, in hit points dealt.
+	//
+	// Derived, not tuned: trading hit point for hit point is only a fair deal
+	// against something our own size, so this is simply how much bigger their
+	// pool is than ours. Re-stat the leek, or meet something twice our weight,
+	// and the AI turns cautious on its own with nothing to edit.
+	static real risk = 1.0
+
+	// Both of these have to be current before anything asks about danger, and
+	// the firing step asks long before repositioning does — so Brain refreshes
+	// them at the top of every round rather than Field doing it on the way in.
+	static void gauge() {
+		real ours = 0.0
+		for (Ent e in State.friends) ours += e.maxLife
+		real theirs = 0.0
+		for (Ent e in State.foes) theirs += e.maxLife
+		if (ours < 1.0) ours = 1.0
+
+		real r = theirs / ours
+		// Clamped: a summon war or a nearly-dead opponent should not talk us
+		// into either suicide or total paralysis.
+		if (r < 0.5) r = 0.5
+		if (r > 3.0) r = 3.0
+		Field.risk = r * Field.winning()
+
+		integer t = getTurn() ?? 0
+		if (t >= 45) {
+			real late = min(1.0, (t - 45) as real / 19.0)
+			Field.risk = Field.risk * (1.0 - 0.6 * late)
+			Field.aggro = 1.0 + 1.5 * late
+		} else {
+			Field.aggro = 1.0
+		}
+
+		// Behavioral read: a squad that keeps falling back must be run
+		// down, not respected; one closing fast earns extra caution so the
+		// kiting and the preventive shields get priced honestly.
+		real press = State.pressure()
+		if (press < -0.5) Field.aggro = Field.aggro * 1.35
+		else if (press > 0.5) Field.risk = Field.risk * 1.15
+
+		// Heavy hitters: an enemy whose strength clearly outclasses ours
+		// gets the defensive posture early — broken lines of sight and
+		// shields priced honestly from the first step into its reach,
+		// not after we already paid for the lesson.
+		real myStr = 0.0
+		for (Ent f in State.friends) {
+			if (f.id == State.me) { myStr = f.str; break }
+		}
+		if (myStr > 0) {
+			for (Ent foe in State.foes) {
+				if (!foe.junk && foe.str > myStr * 1.25) {
+					Field.risk = Field.risk * 1.25
+					break
+				}
+			}
+		}
+	}
+
+	/*
+	 * How far ahead or behind we are right now, on tagadalive's curve: current
+	 * life AND head count, averaged, mapped to 0.5 when comfortably ahead and
+	 * 1.5 when losing. The structural term above says how our BUILD compares;
+	 * this says how the fight is actually going.
+	 *
+	 * It replaces a hand-rolled 1 + 2*(1 - lifeRatio), which reached 3.0 at
+	 * death's door and made the AI stop fighting exactly when trading was the
+	 * only thing left that could win.
+	 */
+	static real winning() {
+		real ourLife = 0.0
+		integer ourCount = 0
+		for (Ent e in State.friends) {
+			ourLife += e.life
+			ourCount++
+		}
+		real theirLife = 0.0
+		integer theirCount = 0
+		for (Ent e in State.foes) {
+			theirLife += e.life
+			theirCount++
+		}
+
+		real byLife = theirLife > 0 ? ourLife / theirLife : 1.0
+		real byHead = theirCount > 0 ? (ourCount as real) / theirCount : 1.0
+		real m = 1.5 - 0.5 * (byLife + byHead) / 2.0
+		if (m < 0.5) m = 0.5
+		if (m > 1.5) m = 1.5
+		return m
+	}
+
+	// How much of a foe's burst survives a broken line of sight. Not zero — it
+	// has movement, and most of what it needs is one step sideways.
+	static real COVER = 0.15
+
+	// tagadalive's CANDIE_MODIFIER: how much worse a cell that can kill us is
+	// than the same damage spread over cells that cannot.
+	static real LETHAL = 5.0
+
+	static real W_APPROACH = 40.0
+	static real W_HIDE = 120.0        // approach tie-break only, own scale
+	static real W_ALLY = 6.0
+	static integer ALLY_SPAN = 8
+
+	// Endgame: from turn 45 the draw clock starts mattering. Caution decays
+	// linearly to 40% by the turn-64 cap while the approach weight grows to
+	// 2.5x — a fleeing enemy or a stally tank must be run down, not respected.
+	static real aggro = 1.0
+
+	// Repositioning only ever looks at the cheapest reachable cells anyway —
+	// BFS order — so scanning past this buys nothing and costs ops. Extra
+	// cores buy extra cells, capped so the tail stays affordable.
+	static integer SCAN_CAP = 32
+
+	static integer scanCap() {
+		integer mo = getMaxOperations() ?? 0
+		if (mo <= 1000000) return Field.SCAN_CAP
+		integer c = Field.SCAN_CAP + (mo - 1000000) / 1000000 * 8
+		if (c > 64) c = 64
+		return c
+	}
+
+	// Peek evaluation for the lane bonus: an aligned post is a real peek
+	// when it is not lethal, and either a zero-peril cell sits inside the
+	// MP left after the walk, or the exchange is already ours — shield,
+	// life edge, or a turn where dealt damage beat what we suffered.
+	static Array<integer> _safe = []
+	static boolean _safeReady = false
+	static boolean _edge = false
+
+	// Zero-peril cells among this turn's candidates — the retreat half of
+	// the peek check. Built lazily on the first aligned cell: most turns
+	// never ask, and when the search is truncated by CAP the work is never
+	// spent on cells that would not have been scored anyway.
+	static void safeCells() {
+		if (Field._safeReady) return
+		Field._safeReady = true
+		Field._safe = []
+		integer pre = 0
+		integer pcap = Field.scanCap()
+		for (integer cell in Board.order) {
+			if (pre >= pcap) break
+			if (getOperations() > Brain.CAP) break
+			pre++
+			if (Field.peril(cell) <= 0.0) push(Field._safe, cell)
+		}
+	}
+
+	static boolean peekOk(integer cell, real pc) {
+		if (pc >= State.life * 0.65) return false
+		Field.safeCells()
+		integer rem = State.mp - (Board.cost[cell] ?? 0)
+		if (rem > 0) {
+			for (integer s in Field._safe) {
+				if (Board.dist(cell, s) <= rem) return true
+			}
+		}
+		return Field._edge || State.dealt > State.taken
+	}
+
+	// True when the kit can chain an inline gun into a second weapon within
+	// one turn's TP (swap included) — the Laser+Magnum lane combo.
+	static boolean dualGun() {
+		Array<Shell> ar = Kit.arsenalOf(State.me)
+		integer tp = getTotalTP() ?? 12
+		for (Shell a in ar) {
+			if (!a.isGun || !Field.inlineOf(a.id)) continue
+			for (Shell b in ar) {
+				if (b.id == a.id || !b.isGun) continue
+				if (a.cost + 1 + b.cost <= tp) return true
+			}
+		}
+		return false
+	}
+
+	static void reposition() {
+		if (State.mp <= 0) return;
+		if (count(State.foes) == 0) return;
+
+		Board.walk(State.cell, State.mp, State.blocked)
+
+		// Exchange edge for this turn's tail: a live shield pool (read
+		// fresh — cleanup may have just cast one) or a life ratio within
+		// 10 points of the priority target's.
+		Field._edge = (getAbsoluteShield(State.me) ?? 0) > 0
+			|| (getRelativeShield(State.me) ?? 0) > 0
+		if (!Field._edge) {
+			real myR = State.life / max(1.0, State.maxLife)
+			real foeR = 2.0
+			integer tid = State.teamTarget()
+			if (tid >= 0) {
+				for (Ent foe in State.foes) {
+					if (foe.id == tid) {
+						foeR = foe.life / max(1.0, foe.maxLife)
+						break
+					}
+				}
+			} else {
+				integer near = 999
+				for (Ent foe in State.foes) {
+					if (foe.junk) continue
+					integer d = Board.dist(State.cell, foe.cell)
+					if (d < near) {
+						near = d
+						foeR = foe.life / max(1.0, foe.maxLife)
+					}
+				}
+			}
+			if (myR >= foeR - 0.10) Field._edge = true
+		}
+
+		Field._safeReady = false
+
+		integer target = State.cell
+		real top = -1000000.0
+		boolean armed = false
+		integer scanned = 0
+		integer cap = Field.scanCap()
+		real basePeril = Field.peril(State.cell)
+		real bestPeril = basePeril
+		Array<integer> candCell = []
+		Array<real> candScore = []
+
+		for (integer cell in Board.order) {
+			if (scanned >= cap) break
+			if (getOperations() > Brain.CAP) break
+			scanned++
+			real pw = Field.power(cell)
+			if (pw > 0) armed = true
+			real s = Field.score(cell, pw)
+			push(candCell, cell)
+			push(candScore, s)
+			real p = Field.peril(cell)
+			if (p < bestPeril) bestPeril = p
+		}
+
+		// MP economy after firing: when no reachable cell improves cover
+		// at all, drifting just burns the move needed to hold the lane —
+		// pay 15 per MP spent without a safety gain.
+		boolean waste = State.fired && bestPeril >= basePeril - 0.001
+		for (integer i = 0; i < count(candCell); i++) {
+			real s = candScore[i]
+			if (waste) s = s - 15.0 * (Board.cost[candCell[i]] ?? 0)
+			if (s > top) {
+				top = s
+				target = candCell[i]
+			}
+		}
+
+		if (!armed) {
+			Field.advance()
+			return;
+		}
+		if (target != State.cell) moveTowardCell(target, Board.cost[target] ?? State.mp)
+	}
+
+	/*
+	 * Where each foe could actually be standing when it shoots.
+	 *
+	 * The old model let an enemy close `move` cells in a straight line through
+	 * anything, so a foe four cells away in Manhattan but twelve by path was
+	 * priced as if it were on top of us. That made real cover look worthless
+	 * and had us running from threats that could not arrive.
+	 */
+	static Map<integer, Array<integer>> _stand = [:]
+	static integer _surveyTurn = -1
+	static integer _surveyFoes = -1
+
+	// Enemies do not move while we are taking our turn, so their reachable sets
+	// are a fact of the turn, not of the moment. Recomputed only when the turn
+	// changes or somebody dies.
+	static void survey() {
+		integer turn = getTurn() ?? 0
+		integer heads = count(State.foes)
+		if (Field._surveyTurn == turn && Field._surveyFoes == heads) return;
+		Field._surveyTurn = turn
+		Field._surveyFoes = heads
+
+		Field._stand = [:]
+		Field._peril = [:]
+		for (Ent foe in State.foes) {
+			if (getOperations() > Brain.CAP) break
+			Field._stand[foe.id] = Board.reach(foe.cell, foe.move, State.blocked)
+		}
+	}
+
+	/*
+	 * Risk-weighted damage that could land on `cell` before we act again.
+	 *
+	 * Split out of score() so the firing step can ask "how dangerous is it to
+	 * stand here" without also being told how good the cell is for shooting
+	 * NEXT turn — and so the two steps can never disagree about what danger
+	 * means. Cached per turn for the same reason survey() is.
+	 */
+	static Map<integer, real> _peril = [:]
+
+	static real peril(integer cell) {
+		real? seen = Field._peril[cell]
+		if (seen != null) return seen
+
+		real incoming = 0.0
+		for (Ent foe in State.foes) {
+			// Price it from the closest cell its own legs can actually get it
+			// to, not from where it happens to stand now.
+			Array<integer>? stands = Field._stand[foe.id]
+			integer from = stands == null ? foe.cell : Board.closest(stands, cell)
+			if (from < 0) from = foe.cell
+
+			real burst = Kit.burstAt(foe.id, max(1, Board.dist(from, cell)))
+			if (burst <= 0) continue
+			if (!(Board.los(from, cell) ?? true)) burst = burst * Field.COVER
+			incoming += burst
+		}
+
+		real cost = Field.risk * incoming
+		// Dying is not a linear amount of bad. A cell where what can land on us
+		// exceeds what we have left is in a different category from one that
+		// merely hurts, and no linear risk term says so.
+		if (incoming > 0 && incoming >= State.life) {
+			cost += Field.risk * incoming * (Field.LETHAL - 1.0)
+		}
+
+		Field._peril[cell] = cost
+		return cost
+	}
+
+	static real score(integer cell, real pw) {
+		real pc = Field.peril(cell)
+		// Exchange-aware exposure: once we have fired and hold an edge
+		// (live shield or a life-ratio advantage), danger costs 35% less —
+		// a won trade is not abandoned to stay pretty behind a wall.
+		real total = pw - pc * (State.fired && Field._edge ? 0.65 : 1.0)
+
+		for (Ent friend in State.friends) {
+			if (friend.id == State.me) continue
+			integer d = Board.dist(cell, friend.cell)
+			if (d < Field.ALLY_SPAN) total += Field.W_ALLY * (Field.ALLY_SPAN - d)
+		}
+
+		// Short-range exposure: ending the turn within 6 cells of a foe whose
+		// whole kit reaches <=6 (shotgun, glaive, rock) is how fights get lost.
+		// A broken line of sight or 2+ MP of slack is the only acceptable answer.
+		for (Ent foe in State.foes) {
+			if (Kit.reachOf(foe.id) > 6) continue
+			if (Board.dist(cell, foe.cell) <= 6) total -= 150.0
+		}
+
+		// Standoff bonus: a cell we can shoot from that sits beyond every
+		// foe's effective reach (its MP + its longest item) is the ideal
+		// shoot-and-cover post — they must spend movement just to answer.
+		if (pw > 0) {
+			boolean safe = true
+			for (Ent foe in State.foes) {
+				if (Board.dist(cell, foe.cell) <= foe.envelope) { safe = false; break }
+			}
+			if (safe) total += 25.0
+		}
+
+		// Hit-and-run: once we have fired this turn, a covered firing cell
+		// beats an exposed one — keep the lane, lose the target on them.
+		if (State.fired && pw > 0 && pc < Field.peril(State.cell) * 0.6) {
+			total += 40.0
+		}
+
+		// Full break: after firing, a cell no foe burst can reach at all —
+		// every line and every path cut — outranks a cell that merely
+		// slips back while staying in their sights. With no shield up and
+		// under half life, cover is doubly mandatory.
+		if (State.fired && pc <= 0.0) {
+			total += 100.0
+			if (!Field._edge && State.life < State.maxLife * 0.5) total += 40.0
+		}
+
+		// Lane weapons (laser and friends) only speak on a straight row or
+		// column. Before we fire, an aligned cell with a clear line is where
+		// the heavy barrel pays — paid in full whenever the post is
+		// survivable and the exchange is not a donation: a real retreat
+		// cell inside the MP left, an active shield, a life edge, or a turn
+		// where we already out-damaged what we suffered.
+		if (!State.fired) {
+			integer lane = 0
+			for (Shell s in Kit.arsenalOf(State.me)) {
+				if (lane >= 160) break
+				if (!Field.inlineOf(s.id)) continue
+				for (Ent foe in State.foes) {
+					if (foe.junk) continue
+					if (Board.px[cell] != Board.px[foe.cell]
+						&& Board.py[cell] != Board.py[foe.cell]) continue
+					integer d = Board.dist(cell, foe.cell)
+					if (d < s.lo || d > s.hi) continue
+					if (!Board.aimable(s.launch, cell, foe.cell)) continue
+					if (!(Board.los(cell, foe.cell) ?? false)) continue
+					lane = 110
+					if (Field.dualGun()) lane = 160
+					break
+				}
+			}
+			if (lane > 0) {
+				if (pw > 0 && Field.peekOk(cell, pc)) total += lane
+			} else {
+				// Approach lanes: not aligned yet — a cell sharing the
+				// foe's row or column with a clear line still closes the
+				// axial net for this turn or the next.
+				boolean onLane = false
+				for (Shell s in Kit.arsenalOf(State.me)) {
+					if (onLane) break
+					if (!Field.inlineOf(s.id)) continue
+					for (Ent foe in State.foes) {
+						if (foe.junk) continue
+						if (Board.px[cell] != Board.px[foe.cell]
+							&& Board.py[cell] != Board.py[foe.cell]) continue
+						integer d = Board.dist(cell, foe.cell)
+						if (d > s.hi + State.mp) continue
+						if (!(Board.los(cell, foe.cell) ?? false)) continue
+						onLane = true
+						break
+					}
+				}
+				if (onLane) total += 60.0
+			}
+		}
+
+		// Precision kiting: after firing, a cell every foe must either
+		// out-walk (past its legs + reach) or fail to see is the ideal
+		// shoot-and-cover post — milder than a full break, still paid.
+		if (State.fired && pw > 0) {
+			boolean safe = true
+			for (Ent foe in State.foes) {
+				if (foe.junk) continue
+				integer d = Board.dist(cell, foe.cell)
+				if (d <= foe.envelope && (Board.los(cell, foe.cell) ?? true)) {
+					safe = false
+					break
+				}
+			}
+			if (safe) total += 60.0
+		}
+
+		// Formation: with allies on the board, nobody should plant their
+		// body on a teammate's lane to the priority target, the sturdiest
+		// friend presses forward and the wounded one hangs back.
+		if (count(State.friends) > 1) {
+			Ent? tgt = null
+			integer tid = State.teamTarget()
+			if (tid >= 0) {
+				for (Ent foe in State.foes) {
+					if (foe.id == tid) { tgt = foe; break }
+				}
+			}
+			if (tgt != null) {
+				for (Ent friend in State.friends) {
+					if (friend.id == State.me) continue
+					if (!(Board.los(friend.cell, tgt.cell) ?? false)) continue
+					if (Board.dist(friend.cell, cell) + Board.dist(cell, tgt.cell)
+						== Board.dist(friend.cell, tgt.cell)) {
+						total -= 60.0
+						break
+					}
+				}
+			}
+
+			Ent? tank = null
+			real tankEff = -1.0
+			for (Ent f in State.friends) {
+				real eff = f.life + f.absShield + f.relShield * 0.01 * f.maxLife
+				if (eff > tankEff) {
+					tankEff = eff
+					tank = f
+				}
+			}
+			integer here = 99
+			integer there = 99
+			for (Ent foe in State.foes) {
+				integer d0 = Board.dist(State.cell, foe.cell)
+				integer d1 = Board.dist(cell, foe.cell)
+				if (d0 < here) here = d0
+				if (d1 < there) there = d1
+			}
+			if (tank != null && tank.id == State.me) {
+				if (there < here) total += 20.0
+			} else if (State.life < State.maxLife * 0.5 && there > here) {
+				total += 15.0
+			}
+		}
+
+		return total
+	}
+
+	static Map<integer, boolean> _inline = [:]
+
+	static boolean inlineOf(integer id) {
+		boolean? seen = Field._inline[id]
+		if (seen != null) return seen
+		boolean v = isInlineWeapon(id) ?? false
+		Field._inline[id] = v
+		return v
+	}
+
+	/*
+	 * Nothing in reach from anywhere we can walk: close the gap. Sitting safe
+	 * behind a wall we can never shoot past is exactly how a fight becomes a
+	 * 65-turn draw, so cover here is a tie-breaker among cells that all make
+	 * progress, never a reason to stand still.
+	 *
+	 * The last resort hands the move to the engine's own pathfinder. Manhattan
+	 * distance is obstacle blind, so in a pocket every reachable cell measures
+	 * no closer than the one we stand on and the AI re-picks its own cell
+	 * forever; escaping means walking around the wall, which looks like moving
+	 * backwards. moveToward costs 2500 operations and is only reached when the
+	 * turn had nothing better to do anyway.
+	 */
+	static void advance() {
+		Ent? nearest = null
+		integer here = 999
+		for (Ent foe in State.foes) {
+			integer d = Board.dist(State.cell, foe.cell)
+			if (d < here) {
+				here = d
+				nearest = foe
+			}
+		}
+		if (nearest == null) return;
+
+		// Among the cells that genuinely close the gap, take the one the fewest
+		// enemies can see. Walking up in the open hands them a free turn of
+		// shooting before we are close enough to answer.
+		integer target = -1
+		real top = -1000000.0
+		integer scanned = 0
+		for (integer cell in Board.order) {
+			if (scanned >= Field.scanCap()) break
+			if (getOperations() > Brain.CAP) break
+			scanned++
+			integer gap = 99
+			for (Ent foe in State.foes) {
+				integer d = Board.dist(cell, foe.cell)
+				if (d < gap) gap = d
+			}
+			if (gap >= here) continue
+
+			real s = -Field.W_APPROACH * gap * Field.aggro
+			for (Ent foe in State.foes) {
+				if (!(Board.los(foe.cell, cell) ?? true)) s += Field.W_HIDE
+			}
+			if (s > top) {
+				top = s
+				target = cell
+			}
+		}
+
+		if (target < 0) {
+			moveToward(nearest.id, State.mp)
+			return;
+		}
+		moveTowardCell(target, Board.cost[target] ?? State.mp)
+	}
+
+	/*
+	 * Damage we could actually deal from `cell` next turn: a full TP budget
+	 * spent greedily on whichever of our items can be aimed at something from
+	 * here. TP and per-turn use counts will have reset by then, so a fresh
+	 * budget is the honest one.
+	 *
+	 * Unlike the threat term this checks launch geometry, and it matters more
+	 * than it sounds: the heaviest weapon in this kit fires along the axes
+	 * only, so half the cells at the right range cannot use it at all and the
+	 * old measure could not tell them apart.
+	 */
+	static real power(integer cell) {
+		integer tp = getTotalTP() ?? State.tp
+		real total = 0.0
+		for (Shell s in Kit.arsenalOf(State.me)) {
+			if (tp < s.cost) continue
+
+			boolean reaches = false
+			for (Ent foe in State.foes) {
+				integer d = Board.dist(cell, foe.cell)
+				if (d < s.lo || d > s.hi) continue
+				if (!Board.aimable(s.launch, cell, foe.cell)) continue
+				if (s.sight && !(Board.los(cell, foe.cell) ?? false)) continue
+				reaches = true
+				break
+			}
+			if (!reaches) continue
+
+			integer shots = floor(tp / s.cost)
+			if (s.uses >= 0 && shots > s.uses) shots = s.uses
+			if (shots <= 0) continue
+			total += shots * s.dmg
+			tp -= shots * s.cost
+		}
+		return total
+	}
+}

@@ -1,0 +1,466 @@
+/*
+ * The turn.
+ *
+ *   1. generate every possible action
+ *   2. simulate its effects
+ *   3. score it
+ *   4. play them best-first until one lands
+ *   5. if something landed, start over — the board has changed
+ *   6. reposition
+ *
+ * Re-generating from scratch after every action is what removes the need for
+ * any lookahead: a kill, a spent cooldown or a fresh shield all show up in the
+ * next round's scores for free.
+ */
+class Brain {
+	// Stop searching well short of the ceiling. Everything after this point
+	// still has to move and fire, and blowing the budget forfeits the turn.
+	static real SAFETY = 0.70
+
+	// Hard cap for the single-core profile: the server budget is 1M ops but
+	// the target is a strict < 220k per turn. Planning stops here no matter
+	// what getMaxOperations() claims, and every hot loop checks it too.
+	static integer CAP = 175000
+
+	static integer ROUNDS = 12       // hard stop; 10 TP cannot buy more
+	static integer TRIES = 8         // alternatives to try per round
+
+	// Set each round: incoming burst + ticking damage already exceeds our
+	// life — every non-lethal play is a donation.
+	static boolean _desperate = false
+
+	/*
+	 * Last-resort turn. Runs only when the advanced search threw or left
+	 * the TP pool untouched while a real enemy could be hit: close on the
+	 * nearest foe, fire the cheapest legal weapon, then any ready chip.
+	 * Every call is a plain native — if the board itself is the problem,
+	 * this fails cheap and the turn is no worse than before.
+	 */
+	static void emergency() {
+		State.refresh()
+		integer nearId = -1
+		integer nearCell = -1
+		integer bd = 99
+		for (Ent foe in State.foes) {
+			if (foe.junk) continue
+			integer d = Board.dist(State.cell, foe.cell)
+			if (d < bd) {
+				bd = d
+				nearId = foe.id
+				nearCell = foe.cell
+			}
+		}
+		if (nearId < 0) return;
+		if (State.mp > 0 && bd > Kit.reachOf(State.me)) {
+			moveToward(nearId, State.mp)
+		}
+
+		integer tp = getTP() ?? 0
+		for (Spec s in Kit.all) {
+			if (getOperations() > Brain.CAP) return;
+			if (!s.isGun || !s.ready()) continue
+			if (s.realCost(State.held) > tp) continue
+			integer d = Board.dist(State.cell, nearCell)
+			if (d < s.minRange || d > s.maxRange) continue
+			if (State.held != s.id) {
+				setWeapon(s.id)
+				State.held = s.id
+			}
+			if ((canUseWeaponOnCell(s.id, nearCell) ?? false)
+				&& (useWeaponOnCell(nearCell) ?? 0) > 0) return;
+		}
+		for (Spec s in Kit.all) {
+			if (getOperations() > Brain.CAP) return;
+			if (s.isGun || !s.ready()) continue
+			if (s.realCost(State.held) > tp) continue
+			for (integer at in [nearCell, State.cell]) {
+				if (Board.solid[at]) continue
+				integer d = Board.dist(State.cell, at)
+				if (d < s.minRange || d > s.maxRange) continue
+				if (!(canUseChipOnCell(s.id, at) ?? false)) continue
+				if ((useChipOnCell(s.id, at) ?? 0) > 0) return;
+			}
+		}
+	}
+
+	static boolean idle() {
+		integer tp = getTP() ?? 0
+		integer mtp = getTotalTP() ?? 0
+		integer mp = getMP() ?? 0
+		integer mmp = getTotalMP() ?? 0
+		// Both pools untouched: a healthy turn always spends TP on actions
+		// and MP on the retreat, so this only fires on a truly dead turn.
+		if (mtp <= 0 || mmp <= 0) return false;
+		if (tp < mtp - 1 || mp < mmp - 1) return false;
+		State.refresh()
+		for (Ent foe in State.foes) {
+			if (foe.junk) continue
+			for (Spec s in Kit.all) {
+				if (!s.canHarm || !s.ready()) continue
+				if (s.realCost(State.held) > tp) continue
+				integer d = Board.dist(State.cell, foe.cell)
+				if (d >= s.minRange && d <= s.maxRange) return true
+			}
+		}
+		return false
+	}
+
+	/*
+	 * Search ceiling scaled to the budget we actually got. The engine prices
+	 * one core at 1M operations, so anything at or under that is the proven
+	 * single-core profile and keeps 175k; every extra million buys ~69k more
+	 * headroom up to 450k — never past 70% of the native budget, so the
+	 * tail work after the last guard can never forfeit the turn.
+	 */
+	static integer baseCap() {
+		integer mo = getMaxOperations() ?? 0
+		if (mo <= 1000000) return 175000
+		integer c = 175000 + ((mo - 1000000) / 1000000) * 69000
+		if (c > 450000) c = 450000
+		return c
+	}
+
+	// Extra cores buy extra alternative plans per round, capped so the
+	// per-round work stays inside the widened ceiling.
+	static integer tries() {
+		integer mo = getMaxOperations() ?? 0
+		if (mo <= 1000000) return Brain.TRIES
+		integer t = Brain.TRIES + (mo - 1000000) / 1000000 * 4
+		if (t > 16) t = 16
+		return t
+	}
+
+	static integer ceiling() {
+		integer c = (getMaxOperations() * Brain.SAFETY) as integer
+		if (c > Brain.CAP) c = Brain.CAP
+		return c
+	}
+
+	static void play() {
+		Board.init()
+		Kit.init()
+		State.fired = false
+
+		integer cap = Brain.ceiling()
+
+		for (integer round = 0; round < Brain.ROUNDS; round++) {
+			if (getOperations() > cap) break
+
+			State.refresh()
+			if (count(State.foes) == 0) break
+			if (State.tp <= 0) break
+
+			// Work per round grows with the entity count (aims, peril, survey),
+			// so the search ceiling shrinks on crowded boards: the tail after
+			// the last guard — refresh, survey, reposition — stays under 185k.
+			Brain.CAP = max(120000,
+				Brain.baseCap() - 8000 - 8000 * max(0, count(State.all) - 2))
+			cap = Brain.ceiling()
+			Sim.rebase()
+			// Danger has to be current before the firing step consults it, and
+			// the firing step runs long before repositioning does.
+			Field.gauge()
+			Field.survey()
+
+			// Desperation check: if the enemy burst plus whatever damage is
+			// already ticking on us drops us this turn, only lethal plays
+			// matter — the planner discounts everything else accordingly.
+			Brain._desperate = State.life > 0
+				&& Brain.incomingDamage() + max(0.0, -State.projOf(State.me)) >= State.life
+
+			// Survival sequence: below 60% life, heal BEFORE shooting when no
+			// guaranteed kill is on the table this turn.
+			if (Brain.healFirst()) continue
+
+			Array<Shot> shots = Plan.generate()
+			if (count(shots) == 0) break
+
+			boolean acted = false
+			for (integer attempt = 0; attempt < Brain.tries(); attempt++) {
+				Shot? pick = Plan.best(shots)
+				if (pick == null) break
+				pick.tried = true
+				if (Plan.fire(pick)) {
+					acted = true
+					State.fired = true
+					break
+				}
+			}
+			if (!acted) break
+		}
+
+		State.refresh()
+		Field.gauge()
+		Field.survey()
+		Brain.cleanup()
+		// Survival mode: incoming burst could kill us next turn — the retreat
+		// must price danger far above our own firepower.
+		if (Brain.survival()) Field.risk = Field.risk * 2.5
+		Field.reposition()
+	}
+
+	/*
+	 * Spend whatever TP the planner could not use on support chips, shields
+	 * first. An approach turn must never end with 3+ TP idle while a defensive
+	 * or buff chip is ready — motivation and shields are worth more arriving
+	 * at the fight than any marginal damage we declined to simulate.
+	 */
+	static void cleanup() {
+		// Threat picture for this turn's leftovers: can anything actually hit
+		// us next turn, is the incoming burst lethal, does the enemy build
+		// bypass shields?
+		real incoming = Brain.incomingDamage()
+		boolean noThreat = incoming <= 0.0
+		boolean surv = false
+		if (incoming >= State.life * 0.85) {
+			for (Ent foe in State.foes) {
+				if (foe.junk) continue
+				integer d = Board.dist(State.cell, foe.cell)
+				if (d < 1) d = 1
+				if (Kit.burstAt(State.me, d) >= foe.life) { surv = false; break }
+				surv = true
+			}
+		}
+		boolean magic = Brain.enemyMagic()
+
+		// Approach gate: if no real foe can be brought into a damage
+		// exchange this turn or next — beyond our legs, our reach and their
+		// closing move — then strength buffs are wasted cooldowns.
+		// Mobility and tempo (TP/MP) stay available: they are what makes
+		// the approach and the big-TP combos happen at all.
+		integer minD = 99
+		integer foeMove = 0
+		integer foeEnv = 0
+		for (Ent foe in State.foes) {
+			if (foe.junk) continue
+			integer d = Board.dist(State.cell, foe.cell)
+			if (d < minD) minD = d
+			if (foe.move > foeMove) foeMove = foe.move
+			if (foe.envelope > foeEnv) foeEnv = foe.envelope
+		}
+		integer myMove = getTotalMP() ?? State.mp
+		boolean noExchange = minD <= 99 && minD > myMove + Kit.reachOf(State.me) + foeMove
+		// Contact turn, tightened: a 3-turn shield must still be running
+		// when the enemy actually trades shots — their legs+reach plus a
+		// two-cell margin, not our whole approach budget. Casting on turn 1
+		// at 10 cells lets the buff expire right when the burst lands.
+		boolean contact = minD <= 99 && minD <= foeEnv + 2
+
+		Array<Spec> cands = []
+		for (Spec s in Kit.all) {
+			if (getOperations() > Brain.CAP) return;
+			if (s.isGun || !s.canMend || !s.ready()) continue
+			if (s.realCost(State.held) > (getTP() ?? 0)) continue
+			push(cands, s)
+		}
+		// Shields first (cheapest first so two fit), then TP/MP/STR buffs,
+		// heals last and only when actually hurt — unless survival mode, where
+		// the heal jumps the queue and magic builds demote shields below the
+		// free buffs. Selection sort on (rank, cost): lists are <= 8 entries.
+		Array<Spec> sorted = []
+		Array<boolean> used = []
+		for (integer k = 0; k < count(cands); k++) push(used, false)
+		for (integer k = 0; k < count(cands); k++) {
+			integer bi = -1
+			integer br = 99
+			integer bc = 999999
+			for (integer j = 0; j < count(cands); j++) {
+				if (used[j]) continue
+				Spec s = cands[j]
+				integer base = Brain.rankOf(s)
+				boolean isShield = base == 0
+				// Shields only earn their cooldown once the enemy is close
+				// enough to trade shots — and only when something can
+				// actually hurt us. Earlier casts expire before contact.
+				if (isShield && (noThreat || !contact)) { used[j] = true; continue }
+				integer r = base
+				if (surv && r == 4) r = -1
+				if (magic && isShield) r = 3
+				// Tempo stays free even at range — Motivation and leather
+				// boots are how the approach and the 14-TP combos happen.
+				// Only the strength steroid waits for contact.
+				if (noExchange && r == 3) { used[j] = true; continue }
+				if (r == 4 && !surv) {
+					if (s.hasRegen) {
+						// Heal-over-time earns its keep across every remaining
+						// turn: cast it preventively when somewhat hurt and a
+						// real threat can reach us next turn.
+						if (State.life >= State.maxLife * 0.90 || incoming <= 0.0) {
+							used[j] = true
+							continue
+						}
+					} else if (State.life >= State.maxLife * 0.80) {
+						used[j] = true
+						continue
+					}
+				}
+				if (r < br || (r == br && s.realCost(State.held) < bc)) {
+					bi = j
+					br = r
+					bc = s.realCost(State.held)
+				}
+			}
+			if (bi < 0) break
+			used[bi] = true
+			push(sorted, cands[bi])
+		}
+		for (Spec s in sorted) {
+			if (getOperations() > Brain.CAP) return;
+			if (!s.ready()) continue
+			if (s.realCost(State.held) > (getTP() ?? 0)) continue
+			integer me = State.me
+			if ((useChip(s.id, me) ?? 0) > 0) continue
+			integer? on = getCell(me)
+			if (on != null && (canUseChipOnCell(s.id, on) ?? false)
+				&& (useChipOnCell(s.id, on) ?? 0) > 0) continue
+		}
+	}
+
+	/*
+	 * Damage the enemies could realistically land on us next turn: each foe
+	 * spends its full TP budget on whatever reaches from its closest reachable
+	 * cell, discounted when it cannot see us. Cached per turn by Kit.burstAt.
+	 */
+	static real incomingDamage() {
+		real total = 0.0
+		for (Ent foe in State.foes) {
+			integer d = Board.dist(State.cell, foe.cell) - foe.move
+			if (d < 1) d = 1
+			if (d > 31) continue
+			real b = Kit.burstAt(foe.id, d)
+			if (b <= 0) continue
+			if (d > 1 && !(Board.los(foe.cell, State.cell) ?? true)) b = b * 0.3
+			total += b
+		}
+		return total
+	}
+
+	/*
+	 * Lethal check: the enemy burst could drop us under 15% of life next turn
+	 * AND we cannot finish a real target this turn — survival mode.
+	 */
+	static boolean survival() {
+		if (State.maxLife < 1) return false
+		real incoming = Brain.incomingDamage() + max(0.0, -State.projOf(State.me))
+		if (incoming < State.life * 0.85) return false
+		for (Ent foe in State.foes) {
+			if (foe.junk) continue
+			integer d = Board.dist(State.cell, foe.cell)
+			if (d < 1) d = 1
+			if (Kit.burstAt(State.me, d) >= foe.life) return false
+		}
+		return true
+	}
+
+	/*
+	 * Enemy build read: a foe whose magic+science damage out-damages its
+	 * strength hits through shields — detected from its real loadout, so any
+	 * poison/nova/spell build is recognised with no hardcoded item.
+	 */
+	static boolean enemyMagic() {
+		for (Ent foe in State.foes) {
+			if (foe.junk) continue
+			Profile p = Kit.profileOf(foe.id)
+			if (p.dmgMag + p.dmgSci > p.dmgStr * 1.2 + 1.0) return true
+		}
+		return false
+	}
+
+	// 0 shield, 1 TP buff, 2 MP buff, 3 STR buff, 4 heal, 5 other support.
+	static integer rankOf(Spec s) {
+		boolean shield = false
+		boolean tp = false
+		boolean mp = false
+		boolean str = false
+		boolean heal = false
+		for (var row in s.fx) {
+			integer type = row[0] as integer
+			if (type == EFFECT_ABSOLUTE_SHIELD || type == EFFECT_RAW_ABSOLUTE_SHIELD
+				|| type == EFFECT_RELATIVE_SHIELD || type == EFFECT_RAW_RELATIVE_SHIELD
+				|| type == EFFECT_BUFF_RESISTANCE || type == EFFECT_RAW_BUFF_RESISTANCE) shield = true
+			if (type == EFFECT_BUFF_TP || type == EFFECT_RAW_BUFF_TP) tp = true
+			if (type == EFFECT_BUFF_MP || type == EFFECT_RAW_BUFF_MP) mp = true
+			if (type == EFFECT_BUFF_STRENGTH || type == EFFECT_RAW_BUFF_STRENGTH) str = true
+			if (type == EFFECT_HEAL || type == EFFECT_RAW_HEAL) heal = true
+		}
+		if (shield) return 0
+		if (tp) return 1
+		if (mp) return 2
+		if (str) return 3
+		if (heal) return 4
+		return 5
+	}
+
+	/*
+	 * CHIP_CURE-style priority: under 60% life, spend the heal before the
+	 * attack — but never when this turn already guarantees a kill, and never
+	 * so deep into the TP pool that no weapon or damage chip can still fire.
+	 * Returns true when a heal chip was actually cast.
+	 */
+	static boolean healFirst() {
+		if (State.maxLife < 1) return false
+		if (State.life >= State.maxLife * 0.60) return false
+
+		// A guaranteed kill this turn beats healing: finish them first.
+		for (Ent foe in State.foes) {
+			if (foe.junk) continue
+			integer d = Board.dist(State.cell, foe.cell)
+			if (Kit.burstAt(State.me, max(1, d)) >= foe.life) return false
+		}
+
+		// Cheapest damaging item still affordable AFTER the heal.
+		integer attackCost = 99
+		for (Spec spec in Kit.all) {
+			if (!spec.canHarm || !spec.ready()) continue
+			integer cost = spec.realCost(State.held)
+			if (cost < attackCost) attackCost = cost
+		}
+		if (attackCost == 99) attackCost = 0
+
+		// Best heal-per-TP support chip that is ready and leaves room to hit.
+		Spec? best = null
+		real bestRate = 0.0
+		for (Spec spec in Kit.all) {
+			if (spec.isGun || !spec.canMend || !spec.ready()) continue
+			real heal = 0.0
+			for (var row in spec.fx) {
+				integer type = row[0] as integer
+				if (type == EFFECT_HEAL || type == EFFECT_RAW_HEAL) {
+					heal = max(heal, ((row[1] as real) + (row[2] as real)) / 2.0)
+				}
+			}
+			if (heal <= 0) continue
+			integer cost = spec.realCost(State.held)
+			if (State.tp - cost < attackCost) continue
+			real rate = heal / max(1, cost)
+			if (rate > bestRate) {
+				bestRate = rate
+				best = spec
+			}
+		}
+		if (best == null) return false
+
+		// Self first, then allies, then the legal spots a min-range chip needs.
+		Array<integer> aims = [State.cell]
+		for (Ent friend in State.friends) {
+			if (friend.id == State.me) continue
+			push(aims, friend.cell)
+		}
+		if (best.minRange > 0) {
+			for (integer spot in Plan.nearby(best.minRange)) push(aims, spot)
+		}
+		for (integer at in aims) {
+			if (Board.solid[at]) continue
+			integer d = Board.dist(State.cell, at)
+			if (d < best.minRange || d > best.maxRange) continue
+			if (best.needSight && !(Board.los(State.cell, at) ?? false)) continue
+			if (!(canUseChipOnCell(best.id, at) ?? false)) continue
+			if ((useChipOnCell(best.id, at) ?? 0) > 0) return true
+		}
+		// Entity-spelled heal (self or ally) when the cell form refused.
+		for (Ent friend in State.friends) {
+			if ((useChip(best.id, friend.id) ?? 0) > 0) return true
+		}
+		return false
+	}
+}

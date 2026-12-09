@@ -1,0 +1,10 @@
+include('auto')
+
+Brain.play()
+
+// Last-resort net: a turn that ended with the TP pool untouched while a
+// real enemy was in range of something we own means the search produced
+// nothing — salvage it with the bare-minimum sequence instead of passing.
+if (Brain.idle()) Brain.emergency()
+
+debug('TAGADA_OPS_END T' + getTurn() + ' ops=' + getOperations() + '/' + getMaxOperations())

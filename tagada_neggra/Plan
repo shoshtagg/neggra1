@@ -1,0 +1,672 @@
+/*
+ * Steps 1 and 4: enumerate every action, then try to play them best-first.
+ *
+ * An action is "use this item, aimed at this cell". It carries no position of
+ * its own — where we have to stand is worked out only when we actually try to
+ * play it, which is what keeps generation cheap enough to redo after every
+ * single action.
+ */
+class Shot {
+	Spec spec
+	integer at            // impact cell
+	real score            // change in the capital ratio
+	real rate             // that change per TP spent
+	integer cost          // TP actually charged, swap included
+	boolean tried = false
+
+	/*
+	 * Value per point of TP — plus the cooldown, tagadalive's opportunity cost.
+	 * Spending a chip that then sits idle for six turns is not the same deal as
+	 * spending one we can cast again immediately, even at identical TP, and
+	 * ranking on TP alone cannot see the difference.
+	 */
+	constructor(Spec spec, integer at, real score, integer cost) {
+		this.spec = spec
+		this.at = at
+		this.score = score
+		this.cost = cost
+		this.rate = score / max(1, cost + spec.cool)
+	}
+}
+
+class Plan {
+	// Flip on to see every action the AI weighs and plays.
+	static boolean TRACE = false
+
+	/*
+	 * Every item crossed with every entity on the board — including ourselves
+	 * and our allies, because an area weapon aimed at an enemy standing next
+	 * to us is exactly the mistake this AI has to be able to see coming.
+	 */
+	static Array<Shot> generate() {
+		Array<Shot> shots = []
+		Plan._realFoes = -1
+
+		// Team focus-fire: one shared priority target, identical on every
+		// ally because it only reads the public board. -1 in a duel.
+		integer teamId = count(State.friends) > 1 ? State.teamTarget() : -1
+
+		// Shield timing, read once per generation: a foe whose live shields
+		// more than double its effective HP is a bulwark — shooting it for
+		// chip damage is a waste unless the hit kills.
+		Plan._bulwark = [:]
+		for (Ent foe in State.foes) {
+			if (foe.junk || foe.maxLife < 1) continue
+			real rel = foe.relShield
+			if (rel > 90) rel = 90.0
+			if (rel < -100) rel = -100.0
+			real extra = foe.absShield * Sim.HITS + foe.life * rel / 100.0
+			Plan._bulwark[foe.id] = extra > foe.life * 0.5
+		}
+
+		// Live effects are only worth reading when the kit can actually use
+		// them: a dispel needs a buffed target, an antidote a poisoned ally,
+		// a shackle bonus a real stat removal. Kits without those items skip
+		// the whole scan — getEffects is not free.
+		boolean needReads = false
+		for (Spec spec in Kit.all) {
+			if (spec.hasDispel || spec.hasAnti || spec.hasUnshackle || spec.hasShackle) {
+				needReads = true
+				break
+			}
+		}
+		Plan._poisoned = [:]
+		Plan._shackled = [:]
+		Plan._buffed = [:]
+		Plan._prot = [:]
+		Plan._invuln = [:]
+		Plan._foes = [:]
+		if (needReads) {
+			for (Ent friend in State.friends) {
+				if (getOperations() > Brain.CAP) break
+				Array? fx = getEffects(friend.id)
+				if (fx == null) continue
+				for (var row in fx) {
+					integer t = row[0] as integer
+					if (t == EFFECT_POISON) Plan._poisoned[friend.id] = true
+					if (Plan._isShackle(t)) Plan._shackled[friend.id] = true
+				}
+			}
+			for (Ent foe in State.foes) {
+				if (foe.junk) continue
+				Plan._foes[foe.id] = foe
+				// Only heavy defenses justify spending a cleanse: shield
+				// pools past the pain threshold, resistance buffs, damage
+				// return or invincibility. A bare stat boost is not worth
+				// a lost shot — Proteins at 40% is not a wall.
+				real prot = foe.absShield + foe.relShield * 0.01 * foe.maxLife
+				boolean heavy = foe.absShield >= 50.0 || foe.relShield >= 15.0
+					|| (Plan._bulwark[foe.id] ?? false)
+				Array? fx = getEffects(foe.id)
+				if (fx != null) {
+					for (var row in fx) {
+						integer t = row[0] as integer
+						real v = row[1] as real
+						if ((t == EFFECT_ABSOLUTE_SHIELD || t == EFFECT_RAW_ABSOLUTE_SHIELD) && v >= 50.0) {
+							heavy = true
+							prot = prot + v
+						} else if ((t == EFFECT_RELATIVE_SHIELD || t == EFFECT_RAW_RELATIVE_SHIELD) && v >= 15.0) {
+							heavy = true
+							prot = prot + v * foe.maxLife * 0.01
+						} else if ((t == EFFECT_BUFF_RESISTANCE || t == EFFECT_RAW_BUFF_RESISTANCE) && v >= 100.0) {
+							heavy = true
+							prot = prot + v
+						} else if (t == EFFECT_DAMAGE_RETURN && v >= 15.0) {
+							heavy = true
+							prot = prot + v
+						}
+					}
+				}
+				// Invincibility is an entity state, not an effect row.
+				var st = getStates(foe.id)
+				if (st != null) {
+					for (var s in st) {
+						if (s == STATE_INVINCIBLE) {
+							heavy = true
+							Plan._invuln[foe.id] = true
+							prot = prot + 200.0
+						}
+					}
+				}
+				Plan._prot[foe.id] = prot
+				if (heavy) Plan._buffed[foe.id] = true
+			}
+		}
+
+		// Focus-fire: the real leek closest to dying. Damage on it is worth a
+		// little extra so splash and multi-target options do not scatter the
+		// burst across chests, summons and healthier enemies.
+		Ent? focus = null
+		real focusRatio = 2.0
+		for (Ent foe in State.foes) {
+			if (foe.junk) continue
+			real r = foe.life / max(1.0, foe.maxLife)
+			if (r < focusRatio) {
+				focusRatio = r
+				focus = foe
+			}
+		}
+		integer focusId = focus == null ? -1 : focus.id
+
+		// Approach gate: when no real foe can be brought into a damage
+		// exchange this turn or the next — beyond our legs, our reach and
+		// their closing move — pure self-buffs are wasted cooldowns. Only
+		// mobility (a net MP gain on us) and anything that actually touches
+		// a foe survives the filter; shields stay for the contact turn.
+		integer minD = 99
+		integer foeMove = 0
+		for (Ent foe in State.foes) {
+			if (foe.junk) continue
+			integer d0 = Board.dist(State.cell, foe.cell)
+			if (d0 < minD) minD = d0
+			if (foe.move > foeMove) foeMove = foe.move
+		}
+		integer myMove = getTotalMP() ?? State.mp
+		boolean noExchange = minD <= 99 && minD > myMove + Kit.reachOf(State.me) + foeMove
+
+		// Cheapest ready gun: a cleanse is only worth casting when a real
+		// shot can still follow it this turn.
+		integer minGun = 999999
+		for (Spec g in Kit.all) {
+			if (!g.isGun || !g.ready()) continue
+			integer gc = g.realCost(State.held)
+			if (gc < minGun) minGun = gc
+		}
+
+		for (Spec spec in Kit.all) {
+			if (getOperations() > Brain.CAP) break
+			if (!spec.ready()) continue
+			integer cost = spec.realCost(State.held)
+			if (cost > State.tp) continue
+
+			// What this item can do that no stat delta will ever price:
+			// stripping enemy buffs, cleansing our own. Flags were computed
+			// once in the Spec constructor.
+			boolean hasDispel = spec.hasDispel
+			boolean hasAnti = spec.hasAnti
+			boolean hasUnshackle = spec.hasUnshackle
+			boolean hasShackle = spec.hasShackle
+
+			// Lane-gun combo: swapping to an inline weapon that leaves enough
+			// TP to chain a second gun this same turn is not friction, it is
+			// the Laser+Magnum one-two — the malus below stands down.
+			boolean chainGun = false
+			if (spec.isGun && State.held >= 0 && State.held != spec.id
+				&& Field.inlineOf(spec.id)) {
+				integer rest = State.tp - cost
+				integer otherMin = 999999
+				for (Spec g in Kit.all) {
+					if (!g.isGun || g.id == spec.id || !g.ready()) continue
+					integer gc = g.realCost(spec.id)
+					if (gc < otherMin) otherMin = gc
+				}
+				if (rest >= otherMin) chainGun = true
+			}
+
+			for (integer at in Plan.aims(spec)) {
+				if (getOperations() > Brain.CAP) break
+				// A weapon can never be aimed at the cell you stand on, and a
+				// chip can never be aimed into a wall.
+				if (spec.isGun && at == State.cell) continue
+				if (!spec.isGun && Board.solid[at]) continue
+				// Cheap reject before simulating: nothing in the kit can be
+				// fired further than its own max range from anywhere we could
+				// walk to this turn.
+				if (Board.dist(State.cell, at) - State.mp > spec.maxRange) continue
+
+				Delta d = Sim.apply(spec, State.cell, at)
+
+				// Junk targeting: pure-damage items do not waste the turn on
+				// chests, turrets and summons while a real leek is on the
+				// board — unless the hit kills or splashes onto a real target.
+				Ent? occ = State.at[at]
+				if (occ != null && occ.hostile && occ.junk
+					&& spec.canHarm && !spec.canMend
+					&& Plan.realFoesAlive() && !Plan.deltaPays(d, occ)) continue
+
+				real score = Sim.gain(d)
+
+				// Cleansing and dispelling move no stat, so Sim prices them
+				// at zero and the positivity gate below would drop them
+				// unseen. Their worth is assigned here, before the gate:
+				// a dispel on a buffed/bulwark target, an antidote on a
+				// poisoned ally, an unshackle on a shackled one.
+				if (hasDispel || hasAnti || hasUnshackle) {
+					integer cleanseId = -1
+					if (occ != null && occ.hostile) {
+						if (hasDispel && (Plan._buffed[occ.id] ?? false)) {
+							// Liberation only pays on heavy defenses — and
+							// only when a gun can still follow this turn,
+							// unless the target is invulnerable outright.
+							boolean inv = Plan._invuln[occ.id] ?? false
+							boolean canHit = minGun < 999999 && State.tp - cost >= minGun
+							if (inv || canHit) {
+								real prot = Plan._prot[occ.id] ?? 0.0
+								score = score + 800.0 + min(200.0, prot)
+							}
+						}
+					} else {
+						if (occ != null) cleanseId = occ.id
+						if (at == State.cell) cleanseId = State.me
+						if (cleanseId >= 0) {
+							if (hasAnti && (Plan._poisoned[cleanseId] ?? false)) score = score + 250.0
+							if (hasUnshackle && (Plan._shackled[cleanseId] ?? false)) score = score + 250.0
+						}
+					}
+				}
+
+				if (score <= 0) continue
+
+				boolean killsAny = false
+
+				if (noExchange && !spec.canMend) {
+					boolean foeHit = false
+					for (Ent foe in State.foes) {
+						if (foe.junk) continue
+						if (d.get(foe.id, Sim.S_LIFE) < 0 || d.get(foe.id, Sim.S_MP) < 0
+							|| d.get(foe.id, Sim.S_TP) < 0 || d.get(foe.id, Sim.S_STR) < 0
+							|| d.get(foe.id, Sim.S_AGI) < 0) {
+							foeHit = true
+							break
+						}
+					}
+					if (!foeHit && d.get(State.me, Sim.S_MP) <= 0) continue
+				}
+
+				// Kill-confirm: a simulated kill outweighs every defensive or
+				// kiting consideration — take it even exposed.
+				for (Ent foe in State.foes) {
+					if (foe.life + d.get(foe.id, Sim.S_LIFE) <= 0) {
+						score = score + 5000.0
+						killsAny = true
+						break
+					}
+				}
+				if (focusId >= 0 && d.get(focusId, Sim.S_LIFE) < 0) {
+					score = score + 60.0 * (1.0 - focusRatio)
+				}
+
+				// Team focus-fire: +150 on the shared priority target, on top
+				// of the kill-confirm bonus — the squad converges, it does not
+				// spread its burst.
+				if (teamId >= 0 && d.get(teamId, Sim.S_LIFE) < 0) {
+					score = score + 150.0
+				}
+
+				// Friendly fire is never acceptable: an area item that would
+				// take life off anyone on our side — us included — is refused
+				// outright, however good the enemy damage looks.
+				if (spec.zone != AREA_POINT) {
+					boolean hurtFriend = false
+					for (Ent friend in State.friends) {
+						if (d.get(friend.id, Sim.S_LIFE) < 0) {
+							hurtFriend = true
+							break
+						}
+					}
+					if (hurtFriend) continue
+				}
+
+				// Burst timing: find the real target this shot hurts most and
+				// read how much of the hit the live shields actually eat.
+				// A bulwark that soaks >50% of the damage and survives is a
+				// bad target this turn — buffs and positioning outrank it.
+				// A target with zero shields is the burst window: pay it now.
+				Ent? mainT = null
+				real netHit = 0.0
+				for (Ent foe in State.foes) {
+					if (foe.junk) continue
+					real dmg = -d.get(foe.id, Sim.S_LIFE)
+					if (dmg > netHit) {
+						netHit = dmg
+						mainT = foe
+					}
+				}
+				if (mainT != null && netHit > 0) {
+					boolean kills = mainT.life + d.get(mainT.id, Sim.S_LIFE) <= 0
+					if (!kills) {
+						if (Plan._bulwark[mainT.id] ?? false) {
+							score = score * 0.65
+						} else if (mainT.relShield <= 0 && mainT.absShield <= 0) {
+							score = score + 30.0
+						}
+						// Death by ticking effects: if the poison and regen
+						// already running will drop this foe inside the
+						// horizon, our hit is mostly overkill — spend the TP
+						// somewhere it still matters.
+						real proj = State.projOf(mainT.id)
+						if (proj < 0 && mainT.life + proj <= 0) score = score * 0.6
+					}
+				}
+
+				// Shackles: stripping MP from a short-reach foe stops its
+				// approach cold; stripping TP or strength blunts the burst it
+				// was about to land. Only shackle-capable items pay for the scan.
+				if (hasShackle) {
+					for (Ent foe in State.foes) {
+						if (foe.junk) continue
+						if (d.get(foe.id, Sim.S_MP) < 0 && Kit.reachOf(foe.id) <= 6) score = score + 80.0
+						if (d.get(foe.id, Sim.S_TP) < 0 || d.get(foe.id, Sim.S_STR) < 0) score = score + 60.0
+					}
+				}
+
+				// Desperation: with lethal already inbound, a hit that kills
+				// nobody is a donation — keep only what can still end it.
+				if (Brain._desperate && !killsAny && spec.canHarm && !spec.canMend) {
+					score = score * 0.4
+				}
+
+				// Weapon-switch friction: equipping costs a real TP and a
+				// cooldown slot — a swap that only ties with the held weapon
+				// is a loss. Slight malus keeps the chain on the hot barrel
+				// unless the other one clearly pays.
+				if (spec.isGun && State.held >= 0 && State.held != spec.id && !chainGun) {
+					score = score - 15.0
+					if (score <= 0) continue
+				}
+
+				push(shots, new Shot(spec, at, score, cost))
+			}
+
+			// A support item with a minimum range cannot be aimed at our own
+			// feet, so aiming only at entities makes it unusable. Offer it the
+			// nearest legal empty cells instead and let the area do the work —
+			// that is the only way a chip like drip ever heals us.
+			if (spec.canMend && spec.minRange > 0) {
+				for (integer spot in Plan.nearby(spec.minRange)) {
+					if (State.at[spot] != null) continue
+					Delta d = Sim.apply(spec, State.cell, spot)
+					real score = Sim.gain(d)
+					if (score <= 0) continue
+					push(shots, new Shot(spec, spot, score, cost))
+				}
+			}
+		}
+		shots = Plan.gateProtein(shots)
+		return shots
+	}
+
+	static integer _realFoes = -1
+
+	static boolean realFoesAlive() {
+		if (Plan._realFoes >= 0) return Plan._realFoes > 0
+		integer n = 0
+		for (Ent foe in State.foes) {
+			if (!foe.junk) {
+				n++
+				break
+			}
+		}
+		Plan._realFoes = n
+		return n > 0
+	}
+
+	// Does this simulated delta kill the junk occupant or hurt a real foe?
+	static boolean deltaPays(Delta d, Ent occ) {
+		if (occ.life + d.get(occ.id, Sim.S_LIFE) <= 0) return true
+		for (Ent foe in State.foes) {
+			if (foe.junk) continue
+			if (d.get(foe.id, Sim.S_LIFE) < 0) return true
+			if (d.get(foe.id, Sim.S_ABS) < 0) return true
+			if (d.get(foe.id, Sim.S_REL) < 0) return true
+		}
+		return false
+	}
+
+	/*
+	 * CHIP_PROTEIN rules: it is a two-turn strength buff, worthless on a turn
+	 * that never attacks. When the shot list holds no affordable attack AFTER
+	 * paying for the buff, the buff shot is dropped; when attacks do remain,
+	 * the buff is boosted to the front of the queue so it lands first.
+	 */
+	static Array<Shot> gateProtein(Array<Shot> shots) {
+		Array<Shot> buffs = []
+		Array<Shot> rest = []
+		for (Shot s in shots) {
+			if (s.spec.isGun || !Plan.isProtein(s.spec)) {
+				push(rest, s)
+			} else {
+				push(buffs, s)
+			}
+		}
+		if (count(buffs) == 0) return shots
+
+		// Cheapest attack still fireable once every buff shot is paid for.
+		integer minAttack = 99
+		for (Shot s in rest) {
+			if (!s.spec.canHarm) continue
+			if (s.cost < minAttack) minAttack = s.cost
+		}
+		if (minAttack == 99) {
+			// No attack in the list at all: protein would fire naked.
+			Array<Shot> out = []
+			for (Shot s in rest) push(out, s)
+			return out
+		}
+
+		Array<Shot> kept = []
+		for (Shot b in buffs) {
+			// The buff must leave room for at least TWO attacks afterwards —
+			// a lone follow-up shot rarely repays 3 TP of strength.
+			integer afford = 0
+			for (Shot s in rest) {
+				if (!s.spec.canHarm) continue
+				if (State.tp - b.cost >= s.cost) afford++
+			}
+			if (afford >= 2) {
+				b.rate = b.rate * 1.6
+				push(kept, b)
+			}
+		}
+		for (Shot s in rest) push(kept, s)
+		return kept
+	}
+
+	static Map<integer, boolean> _protein = [:]
+	static Map<integer, boolean> _bulwark = [:]
+	static Map<integer, boolean> _poisoned = [:]
+	static Map<integer, boolean> _shackled = [:]
+	static Map<integer, boolean> _buffed = [:]
+	static Map<integer, real> _prot = [:]
+	static Map<integer, boolean> _invuln = [:]
+	static Map<integer, Ent> _foes = [:]
+
+	// Effect types that count as an enemy buff worth dispersing.
+	static boolean _isBuff(integer type) {
+		return type == EFFECT_RELATIVE_SHIELD || type == EFFECT_ABSOLUTE_SHIELD
+			|| type == EFFECT_RAW_RELATIVE_SHIELD || type == EFFECT_RAW_ABSOLUTE_SHIELD
+			|| type == EFFECT_BUFF_STRENGTH || type == EFFECT_RAW_BUFF_STRENGTH
+			|| type == EFFECT_BUFF_AGILITY || type == EFFECT_RAW_BUFF_AGILITY
+			|| type == EFFECT_BUFF_WISDOM || type == EFFECT_RAW_BUFF_WISDOM
+			|| type == EFFECT_BUFF_RESISTANCE || type == EFFECT_RAW_BUFF_RESISTANCE
+			|| type == EFFECT_BUFF_TP || type == EFFECT_RAW_BUFF_TP
+			|| type == EFFECT_BUFF_MP || type == EFFECT_RAW_BUFF_MP
+			|| type == EFFECT_RAW_BUFF_MAGIC || type == EFFECT_RAW_BUFF_SCIENCE
+			|| type == EFFECT_RAW_BUFF_POWER || type == EFFECT_BOOST_MAX_LIFE
+			|| type == EFFECT_NOVA_VITALITY
+	}
+
+	// Debuffs our side can be suffering that a cleanse chip answers.
+	static boolean _isShackle(integer type) {
+		return type == EFFECT_SHACKLE_STRENGTH || type == EFFECT_SHACKLE_MAGIC
+			|| type == EFFECT_SHACKLE_AGILITY || type == EFFECT_SHACKLE_WISDOM
+			|| type == EFFECT_SHACKLE_TP || type == EFFECT_SHACKLE_MP
+			|| type == EFFECT_VULNERABILITY || type == EFFECT_ABSOLUTE_VULNERABILITY
+			|| type == EFFECT_NOVA_DAMAGE
+	}
+
+	static boolean isProtein(Spec spec) {
+		boolean? cached = Plan._protein[spec.id]
+		if (cached != null) return cached
+		boolean yes = false
+		for (var row in spec.fx) {
+			integer type = row[0] as integer
+			if (type == EFFECT_BUFF_STRENGTH || type == EFFECT_RAW_BUFF_STRENGTH) yes = true
+		}
+		Plan._protein[spec.id] = yes
+		return yes
+	}
+
+	/*
+	 * Every cell worth aiming this item at.
+	 *
+	 * The cells entities stand on are only the obvious ones. For anything with
+	 * an area, the cell BETWEEN two enemies is the one that matters, and no
+	 * amount of aiming at entities will ever find it.
+	 *
+	 * Rather than tabulate the radius of all fifteen area shapes, ask the
+	 * engine the question it already answers: which cells does a blast aimed at
+	 * this entity cover? For every symmetric shape that set is exactly the set
+	 * of cells whose blast would cover the entity — the candidates we want —
+	 * and taking the union over entities gives the overlaps for free.
+	 *
+	 * The nice property is that it costs nothing when it buys nothing: for a
+	 * point item `splash` short-circuits to the entity's own cell without
+	 * touching a native, so a kit with no area weapon generates exactly the
+	 * list it generated before.
+	 *
+	 * Direction-dependent shapes (a laser) are approximated by this, which is
+	 * safe rather than exact: a candidate the engine disagrees with simply
+	 * fails `legal` or `canUseWeaponOnCell` and the turn moves on.
+	 */
+	static Array<integer> aims(Spec spec) {
+		Array<integer> out = []
+		Map<integer, boolean> seen = [:]
+		for (Ent target in State.all) {
+			if (getOperations() > Brain.CAP) break
+			for (integer cell in spec.splash(State.cell, target.cell)) {
+				if (getOperations() > Brain.CAP) break
+				if (seen[cell] != null) continue
+				seen[cell] = true
+				push(out, cell)
+			}
+		}
+		return out
+	}
+
+	// The eight cells exactly `d` away from us along the axes and diagonals.
+	static Array<integer> nearby(integer d) {
+		Array<integer> out = []
+		integer x = Board.px[State.cell]
+		integer y = Board.py[State.cell]
+		integer h = d / 2
+		Plan._spot(out, x + d, y)
+		Plan._spot(out, x - d, y)
+		Plan._spot(out, x, y + d)
+		Plan._spot(out, x, y - d)
+		Plan._spot(out, x + h, y + (d - h))
+		Plan._spot(out, x + h, y - (d - h))
+		Plan._spot(out, x - h, y + (d - h))
+		Plan._spot(out, x - h, y - (d - h))
+		return out
+	}
+
+	static void _spot(Array<integer> out, integer x, integer y) {
+		integer? cell = getCellFromXY(x, y)
+		if (cell == null) return;
+		if (Board.solid[cell]) return;
+		push(out, cell)
+	}
+
+	// Best remaining action by value per TP. A linear scan beats sorting here:
+	// the list is short and we usually only ever want the first few.
+	static Shot? best(Array<Shot> shots) {
+		Shot? pick = null
+		real top = 0.0
+		for (Shot s in shots) {
+			if (s.tried) continue
+			if (pick == null || s.rate > top) {
+				pick = s
+				top = s.rate
+			}
+		}
+		return pick
+	}
+
+	/*
+	 * Walk to the cheapest cell this shot can be taken from, then take it.
+	 * Board.order is BFS order, so the first legal cell in it is also the one
+	 * that leaves the most MP for the retreat.
+	 *
+	 * That last sentence is load-bearing, and three measurements say so. Making
+	 * this step danger-aware — which it plainly is not, and which looks like an
+	 * obvious gap — was tried in full and every version was worse or useless
+	 * (800 fights each, C10/C11):
+	 *
+	 *   safest legal cell + decline shots that cost more danger than they buy
+	 *       21.9%  — catastrophic
+	 *   safest legal cell, no declining
+	 *       30.9%  — still catastrophic
+	 *   cheapest cell, danger only breaking ties between equal-cost cells
+	 *       49.6%  — neutral, so not worth the code
+	 *
+	 * Two reasons it fails. Peril is not a cost of FIRING: the enemy closes on
+	 * us whether or not we shoot, so hanging back never avoids the damage, it
+	 * only forgoes dealing any — danger buys reach, which is the trade
+	 * `Field.score` already makes against firepower, and charging it again here
+	 * double-counts. And `Brain` fires up to twelve times a turn, so walking to
+	 * a safer cell for the first shot spends the MP the later ones needed to
+	 * reach at all; damage dealt fell from 340 to 282 on exactly that.
+	 *
+	 * The place to spend effort is C11 done properly — a real MP reserve — not
+	 * making this function clever.
+	 */
+	static boolean fire(Shot shot) {
+		if (Plan.TRACE) {
+			debug('try ' + shot.spec.label + ' -> ' + shot.at
+				+ ' score ' + shot.score + ' rate ' + shot.rate)
+		}
+		Board.walk(State.cell, State.mp, State.blocked)
+
+		integer stand = -1
+		for (integer cell in Board.order) {
+			if (Plan.legal(cell, shot)) {
+				stand = cell
+				break
+			}
+		}
+		if (stand < 0) return false
+
+		if (stand != State.cell) {
+			moveTowardCell(stand, Board.cost[stand] ?? State.mp)
+			if ((getCell() ?? -1) != stand) return false
+		}
+
+		if (shot.spec.isGun) {
+			if (State.held != shot.spec.id) {
+				setWeapon(shot.spec.id)
+				State.held = shot.spec.id
+			}
+			if (!(canUseWeaponOnCell(shot.spec.id, shot.at) ?? false)) return false
+			return (useWeaponOnCell(shot.at) ?? 0) > 0
+		}
+
+		if (!(canUseChipOnCell(shot.spec.id, shot.at) ?? false)) {
+			// Entity-targeted chips (self buffs, heals on allies) can refuse the
+			// cell form; the entity form is the other legal spelling of the
+			// same cast when the aim cell is occupied.
+			Ent? occ = State.at[shot.at]
+			if (occ != null && (useChip(shot.spec.id, occ.id) ?? 0) > 0) return true
+			return false
+		}
+		if ((useChipOnCell(shot.spec.id, shot.at) ?? 0) > 0) return true
+		Ent? occ2 = State.at[shot.at]
+		if (occ2 != null && (useChip(shot.spec.id, occ2.id) ?? 0) > 0) return true
+		return false
+	}
+
+	// Everything the engine checks in verifyRange + verifyLoS, done by hand
+	// because the natives that answer it (getCellsToUseWeapon, 25834 ops)
+	// would eat the turn.
+	static boolean legal(integer from, Shot shot) {
+		Spec spec = shot.spec
+		if (spec.isGun && from == shot.at) return false
+		if (!spec.isGun && Board.solid[shot.at]) return false
+
+		integer d = Board.dist(from, shot.at)
+		if (d < spec.minRange || d > spec.maxRange) return false
+		if (!Board.aimable(spec.launch, from, shot.at)) return false
+		if (spec.needSight && !(Board.los(from, shot.at) ?? false)) return false
+		return true
+	}
+}

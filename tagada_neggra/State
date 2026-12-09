@@ -1,0 +1,308 @@
+/*
+ * Everything the turn's decisions read about the board, snapshotted once and
+ * then re-snapshotted after each action we actually play — so the next round
+ * of the loop scores against corpses, spent cooldowns and new shields.
+ */
+class Ent {
+	integer id
+	integer cell
+	real life
+	real maxLife
+	real absShield
+	real relShield
+	boolean hostile
+	boolean summoned
+	// Chests, turrets, bulbs, mobs: real targets only count when nothing
+	// better is on the board or the hit is a guaranteed kill.
+	boolean junk = false
+	integer order            // play order within a round; lower acts first
+	integer move             // full MP: how far it can close before shooting
+	integer envelope         // how far it could reach us: full MP + damage range
+
+	// Everything a buff or a shackle can move. Kept per entity so the same
+	// pricing code works on us, an ally or an enemy.
+	real tp
+	real str
+	real mag
+	real sci
+	real agi
+	real wis
+	real res
+	real power
+
+	// 1.0 when this entity can actually bring its damage to bear soon, a small
+	// fraction when it cannot reach anything. Set once the whole board is known.
+	real engagement = 1.0
+
+	constructor(integer id, integer cell, boolean hostile) {
+		this.id = id
+		this.cell = cell
+		this.hostile = hostile
+		this.life = getLife(id) ?? 0
+		this.maxLife = max(1, getTotalLife(id) ?? 1)
+		this.absShield = getAbsoluteShield(id) ?? 0
+		this.relShield = getRelativeShield(id) ?? 0
+		this.summoned = isSummon(id) ?? false
+		if (hostile) {
+			integer? t = getType(id)
+			this.junk = this.summoned || t == null || t != ENTITY_LEEK
+		}
+		this.tp = getTotalTP(id) ?? 0
+		this.str = getStrength(id) ?? 0
+		this.mag = getMagic(id) ?? 0
+		this.sci = getScience(id) ?? 0
+		this.agi = getAgility(id) ?? 0
+		this.wis = getWisdom(id) ?? 0
+		this.res = getResistance(id) ?? 0
+		this.power = getPower(id) ?? 0
+		// getMP reports what is LEFT this round, so an enemy that already
+		// played looks immobile. getTotalMP is the honest threat radius.
+		this.order = getEntityTurnOrder(id) ?? 0
+		this.move = getTotalMP(id) ?? 0
+		this.envelope = this.move + Kit.reachOf(id)
+	}
+}
+
+class State {
+	static integer me = 0
+	static integer order = 0          // our own play order within a round
+	static integer cell = 0
+	static integer held = -1          // weapon currently in hand
+	static integer tp = 0
+	static integer mp = 0
+	static real life = 0
+	static real maxLife = 1
+
+	// Stat scaling, re-read every turn: buffs and debuffs move these.
+	static real strMul = 1.0          // direct damage
+	static real magMul = 1.0          // poison
+	static real wisMul = 1.0          // healing
+	static real sciMul = 1.0          // nova / aftereffect
+	static real resMul = 1.0          // shields we cast
+
+	// Set by Brain when a plan action actually lands this turn: the retreat
+	// then knows it is a hit-and-run, not an approach.
+	static boolean fired = false
+	static real dealt = 0.0           // life removed from foes this turn
+	static real taken = 0.0           // life lost on our side this turn
+	static Map<integer, real> _prevLife = [:]
+
+	static Array<Ent> all = []
+	static Array<Ent> foes = []
+	static Array<Ent> friends = []    // allies AND us
+	static Map<integer, Ent> at = [:] // cell -> occupant
+	static Map<integer, boolean> blocked = [:]
+
+	static void refresh() {
+		State.me = getEntity()
+		State.order = getEntityTurnOrder(State.me) ?? 0
+		State.cell = getCell() ?? 0
+		State.held = getWeapon() ?? -1
+		State.tp = getTP() ?? 0
+		State.mp = getMP() ?? 0
+		State.life = getLife() ?? 0
+		State.maxLife = max(1, getTotalLife() ?? 1)
+
+		real power = 1 + (getPower() ?? 0) / 100.0
+		State.strMul = (1 + max(0, getStrength() ?? 0) / 100.0) * power
+		State.magMul = (1 + max(0, getMagic() ?? 0) / 100.0) * power
+		State.wisMul = 1 + (getWisdom() ?? 0) / 100.0
+		State.sciMul = (1 + max(0, getScience() ?? 0) / 100.0) * power
+		State.resMul = 1 + (getResistance() ?? 0) / 100.0
+
+		State.all = []
+		State.foes = []
+		State.friends = []
+		State.at = [:]
+		State.blocked = [:]
+
+		Array<integer>? enemies = getAliveEnemies()
+		if (enemies != null) {
+			for (integer e in enemies) {
+				integer? on = getCell(e)
+				if (on == null) continue
+				Ent ent = new Ent(e, on, true)
+				push(State.all, ent)
+				push(State.foes, ent)
+				State.at[on] = ent
+				State.blocked[on] = true
+			}
+		}
+
+		Array<integer>? allies = getAliveAllies()
+		if (allies != null) {
+			for (integer a in allies) {
+				integer? on = getCell(a)
+				if (on == null) continue
+				Ent ent = new Ent(a, on, false)
+				push(State.all, ent)
+				push(State.friends, ent)
+				State.at[on] = ent
+				// Our own cell is not an obstacle to ourselves.
+				if (a != State.me) State.blocked[on] = true
+			}
+		}
+
+		// Line of sight is only obstacle-static: an entity standing on the
+		// ray blocks it, and positions change every round — the cache must
+		// not outlive the snapshot it was computed from.
+		Board._los = [:]
+
+		State.observe()
+
+		// Exchange ledger: life deltas between snapshots are the only honest
+		// measure of who is winning the trade this turn — poison ticks and
+		// reflect both count, which is what the peek evaluation wants.
+		real oldMe = State._prevLife[State.me] ?? -1.0
+		if (oldMe >= 0.0 && State.life < oldMe) {
+			State.taken = State.taken + (oldMe - State.life)
+		}
+		State._prevLife[State.me] = State.life
+		for (Ent e in State.foes) {
+			real old = State._prevLife[e.id] ?? -1.0
+			if (old >= 0.0 && e.life < old) {
+				State.dealt = State.dealt + (old - e.life)
+			}
+			State._prevLife[e.id] = e.life
+		}
+
+		// Second pass: an entity's output is only worth what it can deliver.
+		// Without this the AI happily spends its turn buffing strength while
+		// the enemy is twelve cells away and the buff expires before contact.
+		for (Ent e in State.all) {
+			// `envelope` is exactly this span, already paid for in the
+			// constructor — no reason to buy the two natives again.
+			integer span = e.envelope
+			integer best = 99
+			for (Ent other in State.all) {
+				if (other.hostile == e.hostile) continue
+				integer d = Board.dist(e.cell, other.cell)
+				if (d < best) best = d
+			}
+			e.engagement = best <= span ? 1.0 : Sim.IDLE
+		}
+	}
+
+	/*
+	 * Inter-turn memory. LeekScript statics live for the whole fight, so
+	 * what we saw last turn is still here: where each foe stood (a changed
+	 * cell means it spent its own turn moving — closing or fleeing), and a
+	 * projection of the damage and healing already ticking on every entity.
+	 * Runs once per turn: enemy cells cannot change while it is our move.
+	 */
+	static Map<integer, integer> _foeCell = [:]
+	static Map<integer, real> _foeMove = [:]    // EMA of cells closed per turn
+	static Map<integer, real> _foeHold = [:]    // EMA of turns spent stationary
+	static Map<integer, real> _proj = [:]       // id -> net hp delta, ~3 turns
+	static integer _obsTurn = -1
+
+	static void observe() {
+		integer turn = getTurn() ?? 0
+		if (State._obsTurn == turn) return;
+		State._obsTurn = turn
+		State._proj = [:]
+		State.dealt = 0.0
+		State.taken = 0.0
+
+		for (Ent e in State.all) {
+			real delta = 0.0
+			Array? fx = getEffects(e.id)
+			if (fx != null) {
+				for (var row in fx) {
+					integer type = row[0] as integer
+					if (type != EFFECT_POISON && type != EFFECT_HEAL
+						&& type != EFFECT_RAW_HEAL) continue
+					integer turns = row[3] as integer
+					if (turns <= 0) continue
+					integer span = min(turns, 3)
+					real per = row[1] as real
+					if (type == EFFECT_POISON) delta -= abs(per) * span
+					else delta += abs(per) * span
+				}
+			}
+			State._proj[e.id] = delta
+		}
+
+		for (Ent foe in State.foes) {
+			integer? pc = State._foeCell[foe.id]
+			if (pc != null && pc != foe.cell) {
+				integer b = 99
+				integer n = 99
+				for (Ent f in State.friends) {
+					integer d0 = Board.dist(pc, f.cell)
+					integer d1 = Board.dist(foe.cell, f.cell)
+					if (d0 < b) b = d0
+					if (d1 < n) n = d1
+				}
+				real step = (b - n) as real
+				real? cur = State._foeMove[foe.id]
+				State._foeMove[foe.id] = cur == null ? step : cur * 0.5 + step * 0.5
+			} else if (pc != null) {
+				real? h = State._foeHold[foe.id]
+				State._foeHold[foe.id] = h == null ? 1.0 : h * 0.7 + 0.3
+			}
+			State._foeCell[foe.id] = foe.cell
+		}
+	}
+
+	static real projOf(integer id) {
+		return State._proj[id] ?? 0.0
+	}
+
+	/*
+	 * Mean closing speed across the real enemies: positive means the squad
+	 * is hunting us, negative means it keeps falling back. First turns have
+	 * no history and read as zero — neutral, not cowardly.
+	 */
+	static real pressure() {
+		real sum = 0.0
+		integer n = 0
+		for (Ent foe in State.foes) {
+			if (foe.junk) continue
+			sum += State._foeMove[foe.id] ?? 0.0
+			n++
+		}
+		return n == 0 ? 0.0 : sum / n
+	}
+
+	static integer _teamId = -2
+	static integer _teamTurn = -1
+
+	/*
+	 * The team's shared priority target. Every ally computes this from the
+	 * same public board — effective HP through the target's live shields,
+	 * plus how far the whole squad would have to walk — so all of them pick
+	 * the same leek without communicating. Deterministic: equal scores fall
+	 * to the lower entity id, which every client sees identically.
+	 */
+	static integer teamTarget() {
+		integer turn = getTurn() ?? 0
+		if (State._teamTurn == turn && State._teamId != -2) return State._teamId
+		State._teamTurn = turn
+
+		integer allies = 0
+		for (Ent f in State.friends) {
+			if (f.id != State.me) allies++
+		}
+		if (allies == 0) {
+			State._teamId = -1
+			return -1
+		}
+
+		Ent? best = null
+		real bestScore = 0.0
+		for (Ent foe in State.foes) {
+			if (foe.junk) continue
+			real distSum = 0.0
+			for (Ent f in State.friends) distSum += Board.dist(foe.cell, f.cell)
+			real score = Sim.defence(foe, Sim.EMPTY) + distSum * 4.0
+			if (best == null || score < bestScore
+				|| (score == bestScore && foe.id < best.id)) {
+				best = foe
+				bestScore = score
+			}
+		}
+		State._teamId = best == null ? -1 : best.id
+		return State._teamId
+	}
+}
